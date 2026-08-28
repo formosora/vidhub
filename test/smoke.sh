@@ -272,6 +272,9 @@ ck "share page has a player" "<video" "$(curl -s $B/s/$STOK)"
 GK=$(curl -s $B/s/$STOK | grep -o "src=\"/v/[^\"]*\"" | head -1 | sed 's/.*k=//;s/"$//')
 ck "grant opens the stream"  "200" "$(curl -s -o/dev/null -w '%{http_code}' "$B/v/$PN?k=$GK")"
 ck "grant survives Range"    "206" "$(curl -s -o/dev/null -w '%{http_code}' -H 'Range: bytes=0-99' "$B/v/$PN?k=$GK")"
+# A grant lasts hours; a shared cache would outlive it and keep serving the file
+# after the link was revoked. Access control must never be cached.
+ck "granted stream is uncacheable" "private, no-store" "$(curl -s -D- -o/dev/null "$B/v/$PN?k=$GK" | tr -d '\r' | grep -i '^cache-control:')"
 ck "forged grant refused"    "403" "$(curl -s -o/dev/null -w '%{http_code}' "$B/v/$PN?k=99999999999999.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")"
 ck "empty grant refused"     "403" "$(curl -s -o/dev/null -w '%{http_code}' "$B/v/$PN?k=")"
 ck "expired grant refused"   "403" "$(curl -s -o/dev/null -w '%{http_code}' "$B/v/$PN?k=1000000000000.$(echo "$GK" | cut -d. -f2)")"
@@ -574,6 +577,28 @@ ck "cannot ban"                     "403" "$(curl -s -o/dev/null -w '%{http_code
 ck "duplicate username rejected"    "已存在" "$(curl -s -X POST $B/api/admin/users "${A[@]}" -H 'Content-Type: application/json' -d '{"username":"bob","password":"bobpass1"}')"
 ck "short password rejected"        "至少 6 位" "$(curl -s -X POST $B/api/admin/users "${A[@]}" -H 'Content-Type: application/json' -d '{"username":"eve","password":"1"}')"
 ck "admin reset to weak pw blocked" "至少 6 位" "$(curl -s -X PATCH "$B/api/admin/users/$BOB_ID" "${A[@]}" -H 'Content-Type: application/json' -d '{"password":"1"}')"
+
+echo "== #12  cache headers: a CDN may absorb playback, never authorization =="
+ET=$(curl -s -D- -o/dev/null "$B/v/$NC" | tr -d '\r' | grep -i '^etag:' | sed 's/^[^:]*: *//')
+ck "public item is shared-cacheable" "public"    "$(curl -s -D- -o/dev/null "$B/v/$NC" | tr -d '\r' | grep -i '^cache-control:')"
+ck "public item is immutable"        "immutable" "$(curl -s -D- -o/dev/null "$B/v/$NC" | tr -d '\r' | grep -i '^cache-control:')"
+ck "stream carries a validator"      '"'         "$ET"
+ck "matching If-None-Match -> 304"   "304" "$(curl -s -o/dev/null -w '%{http_code}' -H "If-None-Match: $ET" "$B/v/$NC")"
+ck "wildcard If-None-Match -> 304"   "304" "$(curl -s -o/dev/null -w '%{http_code}' -H 'If-None-Match: *' "$B/v/$NC")"
+ck "stale If-None-Match -> 200"      "200" "$(curl -s -o/dev/null -w '%{http_code}' -H 'If-None-Match: "nope"' "$B/v/$NC")"
+ck "304 still states the policy" "immutable" "$(curl -s -D- -o/dev/null -H "If-None-Match: $ET" "$B/v/$NC" | tr -d '\r' | grep -i '^cache-control:')"
+# Browsers only start sending If-Range once they hold a validator, so it becomes
+# load-bearing on the same change that introduces the ETag: honouring a stale one
+# splices bytes from two different files into a single download.
+ck "stale If-Range -> full 200" "200" "$(curl -s -o/dev/null -w '%{http_code}' -H 'If-Range: "stale"' -H 'Range: bytes=0-99' "$B/v/$NC")"
+ck "fresh If-Range -> 206"      "206" "$(curl -s -o/dev/null -w '%{http_code}' -H "If-Range: $ET" -H 'Range: bytes=0-99' "$B/v/$NC")"
+ck "download link caches too" "immutable" "$(curl -s -D- -o/dev/null "$B/d/$NC" | tr -d '\r' | grep -i '^cache-control:')"
+# The Referer check runs at the origin and nowhere else. A publicly cached copy
+# gets handed out by the CDN without ever consulting it — the feature silently off.
+curl -s -X PUT $B/api/admin/settings "${A[@]}" -H 'Content-Type: application/json' -d '{"anti_leech":1}' -o/dev/null
+ck "anti-leech downgrades to private" "private, max-age" "$(curl -s -D- -o/dev/null "$B/v/$NC" | tr -d '\r' | grep -i '^cache-control:')"
+curl -s -X PUT $B/api/admin/settings "${A[@]}" -H 'Content-Type: application/json' -d '{"anti_leech":0}' -o/dev/null
+ck "policy restored after"            "public, max-age"  "$(curl -s -D- -o/dev/null "$B/v/$NC" | tr -d '\r' | grep -i '^cache-control:')"
 
 echo "== path / header hygiene =="
 ck "encoded traversal blocked" "403" "$(curl -s -o/dev/null -w '%{http_code}' --path-as-is "$B/%2e%2e%2fserver.js")"

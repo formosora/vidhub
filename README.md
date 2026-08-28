@@ -23,6 +23,8 @@ in), and an ffmpeg media pipeline — all in one Docker container.
 - Text and image watermarks on a 3×3 position grid, proportional or forced
   scaling, upper and lower size bounds
 - Automatic thumbnails; real HTTP Range/206 streaming, so seeking is instant
+- Content-addressed, so streams ship `immutable` + `ETag` and revalidate to 304 —
+  a CDN absorbs playback; grant-gated and hotlink-protected items opt out
 
 **Content safety**
 - 🛡️ NSFW moderation: a local skin-tone frame heuristic (free) or an external
@@ -178,12 +180,13 @@ DATA_DIR=/tmp/vh-test PORT=8098 ADMIN_PASSWORD=TestPass123 node server/server.js
 BASE=http://localhost:8098 ADMIN_PASSWORD=TestPass123 bash test/smoke.sh
 ```
 
-`test/smoke.sh` — 278 assertions, no ffmpeg required. Covers registration and the
+`test/smoke.sh` — 291 assertions, no ffmpeg required. Covers registration and the
 CAPTCHA, visibility and gallery filtering, share-link formats, the bilingual API,
 uploads that must not be executable, the last administrator that must not be
 lockable, public endpoints that must not leak IPs, settings clamping, quarantined
 content that must not be re-uploadable, quotas and hotlink protection,
-authorization boundaries, and Range/path-traversal handling.
+authorization boundaries, cache directives that must never outlive an access
+rule, and Range/path-traversal handling.
 
 ```bash
 DATA_DIR=/tmp/vh-pipe PORT=8097 ADMIN_PASSWORD=TestPass123 node server/server.js &
@@ -496,6 +499,43 @@ remuxes it to the front. Streams are copied, never re-encoded, so it takes
 seconds and the video is bit-for-bit identical — the test suite asserts the
 video stream MD5 is unchanged. Turn it off with `faststart` if you have a
 reason to keep files exactly as uploaded.
+
+## 🗄 Caching
+
+A filename is the first 16 hex of its content's sha256, so the bytes behind a
+`/v/` URL never change once an item is finished. That makes the strongest cache
+directive there is honest rather than optimistic:
+
+```
+Cache-Control: public, max-age=31536000, immutable
+ETag: "8kn4-mt9eoyfr"
+```
+
+A returning viewer revalidates with `If-None-Match` and gets a 304 — the second
+play of a 400MB file costs zero bytes — and a CDN in front absorbs playback
+instead of forwarding every seek to this process.
+
+Three conditions withdraw the promise, because a cache is only free when it
+cannot outlive an access rule:
+
+| Condition | Policy | Why |
+| --- | --- | --- |
+| `processing` | `private, no-store` | The pipeline may still swap these bytes for a transcode. An immutable copy of the pre-transcode file would outlive the swap by a year |
+| `protected` | `private, no-store` | Playable only while a short-lived grant holds. A shared cache would go on serving it after the grant lapsed and the link was revoked — that whole visibility tier defeated |
+| `anti_leech` on | `private, …, immutable` | The Referer check runs here and nowhere else. A publicly cached copy gets handed out by the CDN without ever consulting it, so the feature would be silently off. The viewer's own browser still caches, which is where most of the win is |
+
+The validator is size + mtime rather than `videos.sha256`: that column holds the
+hash of what was *uploaded*, and it stops describing the served bytes the moment
+the pipeline rewrites the file.
+
+Shipping an ETag also makes `If-Range` load-bearing — browsers only start
+sending it once they hold a validator — so a stale one demotes the request to a
+full `200` instead of splicing bytes from two different files into one download.
+
+Thumbnails follow the same reasoning one tier down: a day's freshness rather
+than `immutable`, since a poster frame is a derived artefact the pipeline may
+legitimately regenerate, and `private` for a `protected` item, whose poster
+gives the content away just as much as the video does.
 
 ## 💾 Disk
 

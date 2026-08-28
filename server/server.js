@@ -20,6 +20,7 @@ import {
   mintGrant, verifyGrant, countShareView, sweepShares,
 } from './lib/shares.js'
 import { leechBlocked } from './lib/security.js'
+import { conf } from './lib/config.js'
 import { sharePwThrottled, noteSharePwFail } from './lib/auth.js'
 import { send, clientIp, readBody } from './lib/util.js'
 import { t, lang } from './lib/i18n.js'
@@ -75,10 +76,72 @@ hasFfmpeg().then(ok => {
   startBackups()    // hourly check; only acts when backups are switched on
 })
 
-/** RFC 7233 single-range streaming — required for seeking in <video>. */
-function serveRange(req, res, file, type, extra = {}) {
-  const size = statSync(file).size
-  const range = req.headers.range
+/**
+ * Strong validators for a file on disk — size plus mtime, the shape nginx and
+ * express both use.
+ *
+ * Deliberately not videos.sha256: that column holds the hash of what was
+ * *uploaded*, and it stops describing the served bytes the moment the pipeline
+ * rewrites the file (mkv -> mp4, or a faststart remux).
+ */
+const validators = st => ({
+  ETag: `"${st.size.toString(36)}-${Math.floor(st.mtimeMs).toString(36)}"`,
+  'Last-Modified': new Date(st.mtimeMs).toUTCString(),
+})
+
+/**
+ * Freshness for stored media.
+ *
+ * A name is the first 16 hex of its content's sha256, so once an item is
+ * finished the bytes behind that URL never change again — the textbook case for
+ * `immutable`, and the difference between a CDN that absorbs playback and one
+ * that forwards every seek to this process. Three conditions withdraw it:
+ *
+ *  - `processing` — the pipeline may still swap these bytes for a transcode,
+ *    and a cached copy of the pre-transcode file would outlive the swap by a
+ *    year.
+ *  - `protected` — playable only while a short-lived grant holds. A shared
+ *    cache would keep serving it long after the grant lapsed and the share link
+ *    was revoked, which is that whole visibility tier defeated.
+ *  - anti-leech — the Referer check runs *here* and nowhere else. A publicly
+ *    cached copy gets handed out by the CDN without ever consulting it, so the
+ *    feature would be silently off. `private` still lets the browser of whoever
+ *    legitimately fetched it cache, which is where most of the win is anyway.
+ */
+function mediaCache(v) {
+  if (v.status !== 'ok' || v.visibility === 'protected') return 'private, no-store'
+  return `${conf('anti_leech') ? 'private' : 'public'}, max-age=31536000, immutable`
+}
+
+/** RFC 9110 §13.1.2 — `*`, a comma-separated list, and the `W/` prefix. */
+function matchesEtag(header, etag) {
+  if (!header) return false
+  if (header.trim() === '*') return true
+  const bare = s => s.trim().replace(/^W\//, '')
+  return header.split(',').some(t => bare(t) === bare(etag))
+}
+
+/**
+ * RFC 7233 single-range streaming — required for seeking in <video>.
+ *
+ * Conditional headers settle before the range does (RFC 9110 §13.2): a matching
+ * If-None-Match ends the exchange at 304 without moving any bytes, and an
+ * If-Range naming a version we no longer hold demotes the request to a full 200
+ * — splicing fresh bytes onto the copy a client already holds would leave it
+ * with a file assembled from two different videos. Browsers only start sending
+ * If-Range once they have a validator, so it becomes load-bearing on the same
+ * commit that introduces the ETag.
+ */
+function serveRange(req, res, file, type, extra = {}, st = null) {
+  const size = (st || statSync(file)).size
+  const etag = extra.ETag || ''
+
+  if (etag && matchesEtag(req.headers['if-none-match'], etag)) {
+    res.writeHead(304, extra)
+    return res.end()
+  }
+  const ifRange = req.headers['if-range']
+  const range = ifRange && ifRange.trim() !== etag ? '' : req.headers.range
   if (range) {
     const m = range.match(/bytes=(\d*)-(\d*)/)
     if (m) {
@@ -151,7 +214,8 @@ http.createServer(async (req, res) => {
       const file = findFile(v)
       if (!file) return send(res, 404, 'not found', 'text/plain', MEDIA_HEADERS)
 
-      const headers = { ...MEDIA_HEADERS }
+      const st = statSync(file)
+      const headers = { ...MEDIA_HEADERS, ...validators(st), 'Cache-Control': mediaCache(v) }
       // Only inert media types render inline. Everything else (and every /d/
       // request) is forced to download as an opaque blob.
       const type = MEDIA_MIME[extname(file).toLowerCase()]
@@ -164,7 +228,7 @@ http.createServer(async (req, res) => {
         const range = req.headers.range || ''
         if (!range || /^bytes=0-/.test(range)) countView(clientIp(req), name)
       }
-      return serveRange(req, res, file, type || 'application/octet-stream', headers)
+      return serveRange(req, res, file, type || 'application/octet-stream', headers, st)
     }
 
     // ---- thumbnail ----
@@ -177,7 +241,20 @@ http.createServer(async (req, res) => {
       // The poster frame gives away the content too — gate it the same way.
       if (v.visibility === 'protected' && !verifyGrant(name, url.searchParams.get('k')))
         return send(res, 403, 'share link required', 'text/plain', BASE_HEADERS)
-      res.writeHead(200, { ...MEDIA_HEADERS, 'Content-Type': 'image/jpeg', 'Cache-Control': 'public, max-age=86400' })
+      // A poster frame gives the content away as much as the video does, so a
+      // `protected` item's thumbnail must not sit in a shared cache either. It
+      // stays on a day's freshness rather than `immutable`: unlike /v/, this is
+      // a derived artefact the pipeline can legitimately regenerate.
+      const tst = statSync(tp)
+      const th = {
+        ...MEDIA_HEADERS, ...validators(tst),
+        'Cache-Control': `${v.visibility === 'protected' ? 'private' : 'public'}, max-age=86400`,
+      }
+      if (matchesEtag(req.headers['if-none-match'], th.ETag)) {
+        res.writeHead(304, th)
+        return res.end()
+      }
+      res.writeHead(200, { ...th, 'Content-Type': 'image/jpeg' })
       return createReadStream(tp).pipe(res)
     }
 

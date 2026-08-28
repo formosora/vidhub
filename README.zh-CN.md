@@ -20,6 +20,8 @@ Vue 3 管理门户 + **零 npm 依赖** Node 服务端（内置 SQLite）+ ffmpe
 - 统一转码 MP4(H.264)/WebM(VP9)，CRF 压缩画质可调
 - 文字/图片水印（九宫格定位）、强制/等比缩放、宽高上下限
 - 自动生成缩略图；HTTP Range/206 真流式播放，拖动秒响应
+- 内容寻址存储 ⇒ 流媒体带 `immutable` + `ETag`，回访复验为 304 ——
+  CDN 可直接吸收播放流量；grant 鉴权与防盗链条目自动退出强缓存
 
 **内容安全**
 - 🛡️ 鉴黄：本地抽帧肤色检测（零成本）或对接外部审核 API，命中自动隔离/删除
@@ -168,9 +170,9 @@ DATA_DIR=/tmp/vh-test PORT=8098 ADMIN_PASSWORD=TestPass123 node server/server.js
 BASE=http://localhost:8098 ADMIN_PASSWORD=TestPass123 bash test/smoke.sh
 ```
 
-`test/smoke.sh`（278 条断言，不需要 ffmpeg）——注册开关与验证码、可见性与广场过滤、
+`test/smoke.sh`（291 条断言，不需要 ffmpeg）——注册开关与验证码、可见性与广场过滤、
 分享链接格式、双语 API、上传内容不可执行、最后一个管理员不可锁死、公开接口不泄露
-IP、设置项越界钳制、隔离内容不可重传、配额与防盗链、越权边界、Range/路径穿越。
+IP、设置项越界钳制、隔离内容不可重传、配额与防盗链、越权边界、缓存指令不得比访问控制活得更久、Range/路径穿越。
 
 ```bash
 DATA_DIR=/tmp/vh-pipe PORT=8097 ADMIN_PASSWORD=TestPass123 node server/server.js &
@@ -429,6 +431,38 @@ MP4 的索引（`moov` atom）可以放在媒体数据之前或之后，而**多
 vidhub 会检查每个存储的 mp4/m4v/mov，索引在后就把它重排到前面。只复制流、不
 重新编码，几秒完事且逐位一致——测试套件会断言视频流 MD5 未变。如果你有理由
 保持文件与上传时完全一致，可以关掉 `faststart`。
+
+## 🗄 缓存
+
+文件名就是内容 sha256 的前 16 位，所以一个 `/v/` 链接背后的字节在处理完成后
+永不改变。这让最强的那条缓存指令成为事实陈述，而不是乐观假设：
+
+```
+Cache-Control: public, max-age=31536000, immutable
+ETag: "8kn4-mt9eoyfr"
+```
+
+回访者用 `If-None-Match` 复验拿到 304 —— 400MB 的片子第二次播放传输 0 字节；
+前面挂 CDN 时，它会真正吸收掉播放流量，而不是把每次拖动都回源到这个进程。
+
+有三种情况会收回这个承诺 —— 缓存只有在不会比访问控制活得更久时才是免费的：
+
+| 情况 | 策略 | 原因 |
+| --- | --- | --- |
+| `processing` | `private, no-store` | 管线可能还要把这些字节换成转码结果。缓存下转码前的版本，会让它比那次替换多活一年 |
+| `protected` | `private, no-store` | 只在短期 grant 有效期内可播。共享缓存会在 grant 过期、分享链接被撤销之后继续吐出内容 —— 那一档可见性就等于形同虚设 |
+| 开启 `anti_leech` | `private, …, immutable` | Referer 校验只在源站执行。公共缓存副本会被 CDN 直接发出去，根本不回源问一句，等于防盗链被静默关闭。降为 `private` 后浏览器本地缓存照旧 —— 收益的大头本来就在那里 |
+
+校验器用的是 size + mtime，而不是 `videos.sha256`：那一列存的是**上传时**的哈希，
+管线一旦重写文件（mkv → mp4、faststart 重排），它就不再描述实际发出的字节了。
+
+发出 ETag 也让 `If-Range` 变成关键路径 —— 浏览器只有在手里有校验器之后才会发它 ——
+所以对不上的 `If-Range` 会被降级成完整 `200`，而不是把两个不同文件的字节拼进
+同一次下载里。
+
+缩略图按同样的道理降一档：用一天的新鲜度而不是 `immutable`，因为封面图是管线
+可以合理重新生成的派生产物；而 `protected` 条目的封面同样泄露内容，所以一律
+`private`。
 
 ## 💾 磁盘
 
