@@ -66,9 +66,10 @@ export function createUpload({ user, ip, orig, size, visibility }) {
   const full = storageReason(declared) || diskReason(declared)
   if (full) return { status: 507, error: full }
 
-  const vis = visibility === 'private' || visibility === 'public'
-    ? visibility
-    : (user?.default_visibility || conf('default_visibility') || 'public')
+  // Already validated by the caller (public | private | protected | null).
+  // Honour an explicit protected the same as the single-shot path does, rather
+  // than quietly downgrading a file the uploader meant to lock down.
+  const vis = visibility || user?.default_visibility || conf('default_visibility') || 'public'
 
   const id = randomUUID()
   const now = Date.now()

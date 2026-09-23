@@ -14,7 +14,7 @@ import { findFile, thumbPath, resumeJobs } from './lib/upload.js'
 import { sweepUploads } from './lib/resumable.js'
 import { startBackups } from './lib/backup.js'
 import { playerPage, unlockPage, gonePage, collectionPage } from './lib/player.js'
-import { getCollection, collectionItems } from './lib/organize.js'
+import { getCollectionByToken, collectionItems } from './lib/organize.js'
 import {
   getShare, shareBlocked, shareNeedsPassword, checkSharePassword,
   mintGrant, verifyGrant, countShareView, sweepShares,
@@ -67,7 +67,7 @@ const MEDIA_HEADERS = {
   'Content-Security-Policy': "default-src 'none'; media-src 'self'; img-src 'self'; sandbox",
 }
 
-ensureAdmin()
+await ensureAdmin()
 hasFfmpeg().then(ok => {
   console.log(`[vidhub] ffmpeg: ${ok ? 'available' : 'MISSING — degraded mode'}`)
   resumeJobs()      // re-queue anything left mid-pipeline by a restart
@@ -274,7 +274,9 @@ http.createServer(async (req, res) => {
     // ---- collection page (embeddable, like the player page) ----
     if (path.startsWith('/c/')) {
       const L = lang(req, url)
-      const c = getCollection(path.slice(3))
+      // Addressed by unguessable token, never by the sequential id, so an
+      // unlisted collection cannot be found by counting up from /c/1.
+      const c = getCollectionByToken(path.slice(3))
       if (!c) return send(res, 404, t(L, 'coll.notFound'), 'text/plain', BASE_HEADERS)
       const items = collectionItems(c.id)
         // A collection is a curated list, not a way around a file's own setting:
@@ -306,7 +308,7 @@ http.createServer(async (req, res) => {
         if (sharePwThrottled(token))
           return html(429, gonePage('share.throttled', L))
         const form = new URLSearchParams(await readBody(req, 4096).catch(() => ''))
-        if (!checkSharePassword(s, form.get('password'))) {
+        if (!(await checkSharePassword(s, form.get('password')))) {
           noteSharePwFail(token)
           return html(401, unlockPage(token, L, { error: 'share.wrongPassword' }))
         }

@@ -32,8 +32,12 @@ import { unlinkSync, statSync, createReadStream } from 'node:fs'
 
 const tokenOf = req => (req.headers.authorization || '').replace(/^Bearer\s+/i, '')
 const page = (url, def = 20, max = 100) => {
-  const p = Math.max(1, parseInt(url.searchParams.get('page') || '1'))
-  const size = Math.min(max, Math.max(1, parseInt(url.searchParams.get('size') || String(def))))
+  // A non-numeric ?page=abc used to become NaN and flow into LIMIT/OFFSET, which
+  // node:sqlite rejects — turning a junk query string into a 500. Fall back to
+  // the defaults instead.
+  const int = (v, d) => { const n = parseInt(v, 10); return Number.isFinite(n) ? n : d }
+  const p = Math.max(1, int(url.searchParams.get('page'), 1))
+  const size = Math.min(max, Math.max(1, int(url.searchParams.get('size'), def)))
   return { p, size, off: (p - 1) * size }
 }
 
@@ -106,7 +110,7 @@ export async function handleApi(req, res, path, url) {
   if (path === '/api/login' && req.method === 'POST') {
     if (loginThrottled(ip)) return fail(429, 'auth.loginThrottled')
     const body = await readJson(req)
-    const u = verifyUser(body.username ?? 'admin', body.password)
+    const u = await verifyUser(body.username ?? 'admin', body.password)
     if (!u) return fail(401, 'auth.badCredentials')
     return send(res, 200, { token: openSession(u.id, !!body.remember), username: u.username, role: u.role })
   }
@@ -127,7 +131,7 @@ export async function handleApi(req, res, path, url) {
     if (conf('register_captcha') && !verifyCaptcha(b.captchaId, b.captcha))
       return fail(400, 'reg.captchaWrong')
     try {
-      const u = createUser(b.username, b.password, 'uploader',
+      const u = await createUser(b.username, b.password, 'uploader',
         confNum('register_daily_limit'), asVisibility(b.visibility) || conf('default_visibility'))
       noteRegistered(ip)
       emit('user.registered', { id: u.id, username: u.username, ip })
@@ -159,11 +163,11 @@ export async function handleApi(req, res, path, url) {
     if (!user) return fail(401, 'auth.unauthorized')
     if (user.via === 'key') return fail(403, 'key.sessionOnly')
     const body = await readJson(req)
-    const u = verifyUser(user.username, body.old)
+    const u = await verifyUser(user.username, body.old)
     if (!u) return fail(403, 'auth.oldPasswordWrong')
     try { assertPassword(body.password) }
     catch (e) { return fail(400, e instanceof AppError ? e.key : 'auth.passwordTooShort') }
-    const { salt, hash } = hashPassword(body.password)
+    const { salt, hash } = await hashPassword(body.password)
     q.run('UPDATE users SET pass_hash=?, salt=? WHERE id=?', hash, salt, user.id)
     q.run('DELETE FROM sessions WHERE user_id=?', user.id)
     return send(res, 200, { ok: true })
@@ -325,7 +329,9 @@ export async function handleApi(req, res, path, url) {
         case 'delete':
           q.run("UPDATE videos SET status='recycled' WHERE name=?", name); break
         case 'restore':
-          q.run("UPDATE videos SET status='ok' WHERE name=?", name); break
+          // recycled → ok only; a moderation ban is lifted by an admin via
+          // /unban, never by the uploader restoring their own file.
+          q.run("UPDATE videos SET status='ok' WHERE name=? AND status='recycled'", name); break
         case 'force': {
           const f = findFile(v); if (f) try { unlinkSync(f) } catch {}
           try { unlinkSync(thumbPath(name)) } catch {}
@@ -378,8 +384,12 @@ export async function handleApi(req, res, path, url) {
     }
     if (req.method === 'POST' && action === 'restore') {
       if (!canWrite) return fail(403, mayManage ? 'key.scopeMissing' : 'auth.forbidden')
-      q.run("UPDATE videos SET status='ok' WHERE name=?", name)
-      return send(res, 200, { ok: true })
+      // Restore only lifts a soft-delete. A quarantined ('banned') item is
+      // reinstated solely by an admin via /unban — scoping the update to
+      // 'recycled' stops an uploader from un-banning their own moderated file
+      // by calling restore on it.
+      const { changes } = q.run("UPDATE videos SET status='ok' WHERE name=? AND status='recycled'", name)
+      return send(res, 200, { ok: changes > 0 })
     }
     if (req.method === 'DELETE' && action === 'force') { // permanent
       if (!canWrite) return fail(403, mayManage ? 'key.scopeMissing' : 'auth.forbidden')
@@ -429,7 +439,7 @@ export async function handleApi(req, res, path, url) {
       const hours = b.expires_in_hours === undefined ? 0 : Number(b.expires_in_hours)
       const views = b.max_views === undefined ? 0 : Number(b.max_views)
       if (!(hours >= 0) || !(views >= 0)) return fail(400, 'share.badLimits')
-      const s = createShare({
+      const s = await createShare({
         name,
         userId: user.id,
         password: b.password,
@@ -641,7 +651,7 @@ export async function handleApi(req, res, path, url) {
     if (path === '/api/admin/users' && req.method === 'POST') {
       const b = await readJson(req)
       try {
-        const u = createUser(b.username, b.password, b.role === 'admin' ? 'admin' : 'uploader',
+        const u = await createUser(b.username, b.password, b.role === 'admin' ? 'admin' : 'uploader',
           Number(b.daily_limit) || 0, asVisibility(b.default_visibility) || conf('default_visibility'))
         return send(res, 200, u)
       } catch (e) {
@@ -664,7 +674,7 @@ export async function handleApi(req, res, path, url) {
 
       if (b.password) {
         try {
-          const { salt, hash } = hashPassword(assertPassword(b.password))
+          const { salt, hash } = await hashPassword(assertPassword(b.password))
           q.run('UPDATE users SET pass_hash=?, salt=? WHERE id=?', hash, salt, id)
           q.run('DELETE FROM sessions WHERE user_id=?', id)
         } catch (e) {

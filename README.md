@@ -73,11 +73,21 @@ Or `docker compose up -d`.
 | `ADMIN_PASSWORD` | `change-me` | Password for the admin account created on first boot (**change it**) |
 | `PORT` | `8080` | Listen port |
 | `DATA_DIR` | `/app/data` | Data directory (videos, thumbnails, SQLite) |
-| `TRUST_PROXY` | `1` | Read the real client IP from `X-Forwarded-For` behind a reverse proxy |
+| `TRUST_PROXY` | `1` | Number of trusted reverse-proxy hops in front of the server (see below) |
 | `FFMPEG_PATH` | `ffmpeg` | Path to a custom ffmpeg binary |
 
 > Without ffmpeg the server falls back to storing originals as-is. Transcoding,
 > watermarking and moderation switch off; everything else keeps working.
+
+> **`TRUST_PROXY` is a hop count, and it matters for security.** The client IP
+> drives login rate-limiting, per-IP upload quotas and the IP allow/deny list.
+> `X-Forwarded-For` is `client, proxy1, …`, and only the entries your own proxies
+> appended (on the right) can be trusted — the rest are attacker-supplied. With
+> `TRUST_PROXY=N` the real client is taken as the `N`-th entry from the right, so
+> set it to exactly how many proxies you run (the default `1` is right for a
+> single nginx/Cloudflare in front). Set `TRUST_PROXY=0` when the server is
+> exposed directly, so only the socket address is used — otherwise a client could
+> spoof its IP with a header and slip past all three checks.
 
 ## 🔌 API
 

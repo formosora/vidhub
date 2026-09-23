@@ -14,7 +14,7 @@
  * uses for anything hanging off a video name.
  */
 import { q } from './db.js'
-import { nowIso } from './util.js'
+import { nowIso, newToken } from './util.js'
 
 /** Loose enough for CJK and spaces, tight enough to stay a label. */
 export const cleanTagName = s => String(s ?? '').trim().replace(/\s+/g, ' ').slice(0, 32)
@@ -98,12 +98,20 @@ export const collectionsOf = userId =>
 export const getCollection = id =>
   q.get('SELECT * FROM collections WHERE id = ?', Number(id) || 0)
 
+/**
+ * Look a collection up by its public token — the only key the /c/ page accepts.
+ * A sequential integer id would let anyone walk /c/1, /c/2, … and read every
+ * "unlisted" collection; the token makes "unlisted" actually mean something.
+ */
+export const getCollectionByToken = tok =>
+  /^[a-f0-9]{32}$/.test(String(tok || '')) ? q.get('SELECT * FROM collections WHERE token = ?', tok) : null
+
 export function createCollection({ userId, username, title, descr = '', visibility = 'private' }) {
   const now = nowIso()
   const r = q.run(
-    'INSERT INTO collections(user_id, username, title, descr, visibility, created, updated) VALUES(?,?,?,?,?,?,?)',
+    'INSERT INTO collections(user_id, username, title, descr, visibility, token, created, updated) VALUES(?,?,?,?,?,?,?,?)',
     userId, username || '', String(title || '').slice(0, 120), String(descr || '').slice(0, 500),
-    visibility === 'public' ? 'public' : 'private', now, now)
+    visibility === 'public' ? 'public' : 'private', newToken().slice(0, 32), now, now)
   return getCollection(Number(r.lastInsertRowid))
 }
 
@@ -166,8 +174,8 @@ export const collectionOut = (c, n = null) => ({
   visibility: c.visibility,
   username: c.username,
   count: n ?? c.n ?? 0,
-  url: `/c/${c.id}`,
-  embed: `<iframe src="/c/${c.id}" width="640" height="420" frameborder="0" allowfullscreen></iframe>`,
+  url: `/c/${c.token}`,
+  embed: `<iframe src="/c/${c.token}" width="640" height="420" frameborder="0" allowfullscreen></iframe>`,
   created: c.created,
   updated: c.updated,
 })

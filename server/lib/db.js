@@ -3,6 +3,7 @@
  * One database file under DATA_DIR; WAL mode for concurrent reads during streams.
  */
 import { DatabaseSync } from 'node:sqlite'
+import { randomUUID } from 'node:crypto'
 import { join } from 'node:path'
 import { mkdirSync } from 'node:fs'
 
@@ -113,6 +114,7 @@ CREATE TABLE IF NOT EXISTS collections (
   title      TEXT NOT NULL DEFAULT '',
   descr      TEXT NOT NULL DEFAULT '',
   visibility TEXT NOT NULL DEFAULT 'private',  -- public = listed | private = unlisted
+  token      TEXT NOT NULL DEFAULT '',         -- unguessable public URL key (/c/<token>)
   created    TEXT NOT NULL,
   updated    TEXT NOT NULL
 );
@@ -207,12 +209,23 @@ for (const [table, column, decl] of [
   ['api_keys', 'scopes', "TEXT NOT NULL DEFAULT 'read,upload,manage'"],
   ['api_keys', 'expires', 'INTEGER NOT NULL DEFAULT 0'],
   ['api_keys', 'last_used', 'INTEGER NOT NULL DEFAULT 0'],
+  ['collections', 'token', "TEXT NOT NULL DEFAULT ''"],
 ]) {
   const cols = db.prepare(`PRAGMA table_info(${table})`).all().map(c => c.name)
   if (!cols.includes(column)) {
     db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${decl}`)
     console.log(`[vidhub] migrated: ${table}.${column} added`)
   }
+}
+
+// Collections were once addressed by their sequential integer id, which made an
+// "unlisted" (private) collection trivially enumerable at /c/1, /c/2, … Backfill
+// an unguessable token for any pre-existing row so that URL stops leaking them.
+{
+  const stale = db.prepare("SELECT id FROM collections WHERE token = '' OR token IS NULL").all()
+  const set = db.prepare('UPDATE collections SET token = ? WHERE id = ?')
+  for (const c of stale) set.run(randomUUID().replaceAll('-', ''), c.id)
+  if (stale.length) console.log(`[vidhub] migrated: assigned tokens to ${stale.length} collection(s)`)
 }
 
 export const q = {

@@ -135,7 +135,7 @@ export function collectionPage(c, items, locale = 'zh', active = 0) {
   // A thumbnail can legitimately be absent (pipeline still running, or ffmpeg
   // unavailable). Hide the broken image rather than showing a torn tile — the
   // filename underneath still identifies the entry.
-  const strip = items.map((v, i) => `<a class="citem${i === active ? ' on' : ''}" href="/c/${c.id}?i=${i}">
+  const strip = items.map((v, i) => `<a class="citem${i === active ? ' on' : ''}" href="/c/${c.token}?i=${i}">
     <img src="/t/${v.name}" alt="" loading="lazy" onerror="this.style.visibility='hidden'">
     <span>${esc(v.orig || v.name)}</span>
   </a>`).join('')

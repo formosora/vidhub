@@ -146,6 +146,9 @@ ck "unknown sort falls back" '"total"' "$(curl -s "$B/api/videos?sort=size%3BDRO
 ck "database survived it" '"total"' "$(curl -s "$B/api/videos?size=1" "${A[@]}")"
 ck "gallery sorts too" '"total"' "$(curl -s "$B/api/public/videos?sort=views&order=desc")"
 ck "recycle sorts too" '"total"' "$(curl -s "$B/api/recycle?sort=size" "${A[@]}")"
+# non-numeric page/size must fall back to defaults, not bind NaN into LIMIT/OFFSET (a 500)
+ck "junk page is not a 500"  '"total"' "$(curl -s "$B/api/public/videos?page=abc&size=xyz")"
+ck "junk page on my list ok" '"total"' "$(curl -s "$B/api/videos?page=-3&size=abc" "${A[@]}")"
 
 echo "== tags =="
 ck "no tags yet"        '"items":[]' "$(curl -s $B/api/tags "${NT[@]}")"
@@ -204,19 +207,24 @@ ck "others cannot edit"   "403" "$(curl -s -o/dev/null -w '%{http_code}' -X PATC
 ck "others cannot delete" "403" "$(curl -s -o/dev/null -w '%{http_code}' -X DELETE "$B/api/collections/$CID" "${NT[@]}")"
 
 echo "== collection page =="
-ck "page renders"      "Season 1" "$(curl -s $B/c/$CID)"
-ck "page has a player" "<video" "$(curl -s $B/c/$CID)"
-ck "unknown id 404"    "404" "$(curl -s -o/dev/null -w '%{http_code}' $B/c/999999)"
-ck "out-of-range index is clamped" "200" "$(curl -s -o/dev/null -w '%{http_code}' "$B/c/$CID?i=9999")"
+# The public page is keyed by an unguessable token, never the sequential id —
+# an "unlisted" collection must not be discoverable by counting up from /c/1.
+CTOK=$(echo "$COLL" | sed 's#.*"url":"/c/\([a-f0-9]*\)".*#\1#')
+ck "url exposes a token" "yes" "$([ ${#CTOK} -eq 32 ] && echo yes)"
+ck "page renders by token" "Season 1" "$(curl -s $B/c/$CTOK)"
+ck "page has a player" "<video" "$(curl -s $B/c/$CTOK)"
+ck "sequential id is not enumerable" "404" "$(curl -s -o/dev/null -w '%{http_code}' $B/c/$CID)"
+ck "unknown token 404"    "404" "$(curl -s -o/dev/null -w '%{http_code}' $B/c/deadbeefdeadbeefdeadbeefdeadbeef)"
+ck "out-of-range index is clamped" "200" "$(curl -s -o/dev/null -w '%{http_code}' "$B/c/$CTOK?i=9999")"
 # a link-only file must not become reachable just because it sits in a collection
 curl -s -X PATCH "$B/api/videos/$BB" "${A[@]}" -H 'Content-Type: application/json' -d '{"visibility":"protected"}' -o/dev/null
-ck "link-only members are omitted" "" "$(curl -s $B/c/$CID | grep -o "$BB")"
+ck "link-only members are omitted" "" "$(curl -s $B/c/$CTOK | grep -o "$BB")"
 curl -s -X PATCH "$B/api/videos/$BB" "${A[@]}" -H 'Content-Type: application/json' -d '{"visibility":"private"}' -o/dev/null
 # purging a file must not leave a dangling member
 curl -s -X DELETE "$B/api/videos/$BA/force" "${A[@]}" -o/dev/null
-ck "purged file leaves the collection" "" "$(curl -s $B/c/$CID | grep -o "$BA")"
+ck "purged file leaves the collection" "" "$(curl -s $B/c/$CTOK | grep -o "$BA")"
 ck "delete collection"  '"ok":true' "$(curl -s -X DELETE "$B/api/collections/$CID" "${A[@]}")"
-ck "its page is gone"   "404" "$(curl -s -o/dev/null -w '%{http_code}' $B/c/$CID)"
+ck "its page is gone"   "404" "$(curl -s -o/dev/null -w '%{http_code}' $B/c/$CTOK)"
 
 echo "== backups =="
 ck "status starts empty" '"items":[]' "$(curl -s $B/api/admin/backups "${A[@]}")"
@@ -245,6 +253,16 @@ ck "delete removes it" '"ok":true' "$(curl -s -X DELETE "$B/api/admin/backups/$(
 curl -s -X PUT $B/api/admin/settings "${A[@]}" -H 'Content-Type: application/json' -d '{"backup_keep":7}' -o/dev/null
 
 echo "== share links (protected visibility) =="
+# An explicit ?visibility=protected at upload time must be honoured, not quietly
+# downgraded to public — the whole tier is worthless if a file the uploader
+# locked down is served (and gallery-listed) as public until they notice.
+head -c 40000 /dev/urandom > protup.mp4
+PUP=$(curl -s -X POST "$B/api/videos?name=protup.mp4&visibility=protected" "${A[@]}" --data-binary @protup.mp4)
+ck "upload honours visibility=protected" '"visibility":"protected"' "$PUP"
+PUN=$(echo "$PUP" | sed 's/.*"name":"\([^"]*\)".*/\1/')
+ck "so its direct stream is refused" "403" "$(curl -s -o/dev/null -w '%{http_code}' $B/v/$PUN)"
+ck "and it is not gallery-listed"    ""    "$(curl -s "$B/api/public/videos?size=60" | grep -o "$PUN")"
+
 head -c 90000 /dev/urandom > prot.mp4
 PN=$(curl -s -X POST "$B/api/videos?name=prot.mp4" "${A[@]}" --data-binary @prot.mp4 | sed 's/.*"name":"\([^"]*\)".*/\1/')
 ck "accepts protected"  '"visibility":"protected"' "$(curl -s -X PATCH "$B/api/videos/$PN" "${A[@]}" -H 'Content-Type: application/json' -d '{"visibility":"protected"}')"
@@ -535,7 +553,13 @@ echo "== #5  banned content cannot be re-uploaded =="
 curl -s -X POST "$B/api/videos/$NV/ban" "${A[@]}" -o/dev/null
 ck "re-upload rejected" "已被隔离" "$(curl -s -X POST "$B/api/videos?name=a.mp4" "${A[@]}" --data-binary @a.mp4)"
 ck "stream returns 451" "451" "$(curl -s -o/dev/null -w '%{http_code}' "$B/v/$NV")"
+# restore is for the recycle bin only. It must not double as a way to lift a
+# moderation ban — otherwise the owner un-bans their own quarantined content.
+ck "restore will not lift a ban"     '"ok":false' "$(curl -s -X POST "$B/api/videos/$NV/restore" "${A[@]}")"
+ck "still quarantined after restore" "451" "$(curl -s -o/dev/null -w '%{http_code}' "$B/v/$NV")"
+ck "bulk restore will not either"    "451" "$(curl -s -X POST $B/api/videos/bulk "${A[@]}" -H 'Content-Type: application/json' -d "{\"action\":\"restore\",\"names\":[\"$NV\"]}" -o/dev/null; curl -s -o/dev/null -w '%{http_code}' "$B/v/$NV")"
 curl -s -X POST "$B/api/videos/$NV/unban" "${A[@]}" -o/dev/null
+ck "admin unban still restores it"   "200" "$(curl -s -o/dev/null -w '%{http_code}' "$B/v/$NV")"
 
 echo "== #8  per-IP quota independent of the log switch =="
 curl -s -X PUT $B/api/admin/settings "${A[@]}" -H 'Content-Type: application/json' -d '{"upload_logs":0,"daily_limit_ip":1}' -o/dev/null

@@ -66,10 +66,17 @@ docker run -d --name vidhub -p 8081:8080 \
 | `ADMIN_PASSWORD` | `change-me` | 首次启动创建 admin 的密码（**务必修改**） |
 | `PORT` | `8080` | 监听端口 |
 | `DATA_DIR` | `/app/data` | 数据目录（视频/缩略图/SQLite） |
-| `TRUST_PROXY` | `1` | 反代后取真实 IP（X-Forwarded-For） |
+| `TRUST_PROXY` | `1` | 前置可信反代的**层数**（详见下方） |
 | `FFMPEG_PATH` | `ffmpeg` | 自定义 ffmpeg 路径 |
 
 > 无 ffmpeg 时自动降级为「原样存储」（转码/水印/鉴黄停用），其余功能不受影响。
+
+> **`TRUST_PROXY` 是「层数」，且关乎安全。** 客户端 IP 决定登录限速、每 IP 上传配额
+> 与 IP 黑白名单。`X-Forwarded-For` 形如 `客户端, 代理1, …`，只有你自己的代理追加在
+> **最右**的那些条目可信，左侧都是调用方可伪造的。设 `TRUST_PROXY=N` 时，真实客户端取
+> 自**右起第 N 项**，所以要正好填你前置的反代层数（默认 `1` 适用于单层 nginx/Cloudflare）。
+> 服务器直接暴露时请设 `TRUST_PROXY=0`，只信任 socket 源地址 —— 否则调用方发一个头部
+> 就能伪造 IP，绕过上面三项检查。
 
 ## 🔌 API
 

@@ -73,13 +73,13 @@ export function verifyGrant(name, k) {
 
 // ---------- shares ----------
 
-export function createShare({ name, userId, password = '', expiresInHours = 0, maxViews = 0, note = '' }) {
+export async function createShare({ name, userId, password = '', expiresInHours = 0, maxViews = 0, note = '' }) {
   const token = newToken().slice(0, 32)
   const hours = Number(expiresInHours) || 0
   const expires = hours > 0 ? Date.now() + hours * 3600_000 : 0
   const max = Math.max(0, Math.floor(Number(maxViews) || 0))
   const pass = String(password || '')
-  const { salt, hash } = pass ? hashPassword(pass) : { salt: '', hash: '' }
+  const { salt, hash } = pass ? await hashPassword(pass) : { salt: '', hash: '' }
   q.run(`INSERT INTO shares(token, name, user_id, pass_hash, salt, expires, max_views, note, created)
          VALUES(?,?,?,?,?,?,?,?,?)`,
     token, name, userId || 0, hash, salt, expires, max, String(note || '').slice(0, 200), nowIso())
@@ -107,9 +107,9 @@ export function shareNeedsPassword(s) {
   return !!(s && s.pass_hash)
 }
 
-export function checkSharePassword(s, password) {
+export async function checkSharePassword(s, password) {
   if (!shareNeedsPassword(s)) return true
-  const { hash } = hashPassword(String(password ?? ''), s.salt)
+  const { hash } = await hashPassword(String(password ?? ''), s.salt)
   const a = Buffer.from(hash), b = Buffer.from(s.pass_hash)
   return a.length === b.length && timingSafeEqual(a, b)
 }

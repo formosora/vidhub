@@ -54,13 +54,35 @@ export const readJson = async (req, max) => {
 /** Filenames coming from users are reduced to a safe charset. */
 export const safeName = s => String(s || 'file').replace(/[^\w.()\-一-鿿]/g, '_').slice(-120)
 
-/** Client IP, honoring a single reverse-proxy hop when TRUST_PROXY=1. */
+/**
+ * Client IP.
+ *
+ * `TRUST_PROXY` is the number of reverse-proxy hops in front of this server (a
+ * bare `1` is the common single-proxy case; `0`/unset means we are exposed
+ * directly and only the socket address is trusted).
+ *
+ * X-Forwarded-For grows left-to-right as `client, proxy1, …, proxyN`, and each
+ * proxy appends the address it *received the connection from* on the right. So
+ * the rightmost entries are the ones our own infrastructure added and can be
+ * trusted; everything further left is supplied by the client and forgeable.
+ * With `hops` trusted proxies, the real client is the `hops`-th entry from the
+ * right. Reading the leftmost entry instead (the old behaviour) let anyone set
+ * their own apparent IP by sending a header — defeating the per-IP login
+ * throttle, upload quotas and the IP allow/deny list all at once.
+ */
 export function clientIp(req) {
-  if (process.env.TRUST_PROXY === '1') {
-    const fwd = req.headers['x-forwarded-for']
-    if (fwd) return String(fwd).split(',')[0].trim()
+  const socketIp = (req.socket.remoteAddress || '').replace(/^::ffff:/, '') || 'unknown'
+  const hops = Math.max(0, Math.floor(Number(process.env.TRUST_PROXY) || 0))
+  if (hops > 0) {
+    const chain = String(req.headers['x-forwarded-for'] || '')
+      .split(',').map(s => s.trim()).filter(Boolean)
+    const idx = chain.length - hops
+    // Enough entries for the declared hop count: take the trusted one. Too few
+    // (misconfiguration, or a client that sent no header) → fall back to the
+    // socket rather than trusting a client-controlled left edge.
+    if (idx >= 0 && chain[idx]) return chain[idx].replace(/^::ffff:/, '')
   }
-  return (req.socket.remoteAddress || '').replace(/^::ffff:/, '') || 'unknown'
+  return socketIp
 }
 
 /** IPv4/IPv6 literal or CIDR match (CIDR for v4 only — good enough for ACLs). */

@@ -173,6 +173,16 @@ wait_done "$NFS2" > /dev/null
 ck "switch respects being turned off" "BACK" "$(boxorder "$(diskfile "$NFS2")")"
 set_conf '{"faststart":1}'
 
+echo "== input format whitelist (#6: a mislabelled upload can't be read as a playlist) =="
+# ffmpeg picks the demuxer from the bytes, not the name, so a concat/playlist
+# script called *.mp4 would otherwise be opened by the concat demuxer and could
+# splice sibling files into the attacker's own output. vidhub passes this exact
+# list as -format_whitelist before every -i; keep it in sync with media.js.
+WL="mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi,mpegts,flv,asf,mpeg,mpegvideo,mpegps,rm,image2,image2pipe,png_pipe,mjpeg,jpeg_pipe,webp_pipe,webp,gif,bmp_pipe"
+printf 'ffconcat version 1.0\nfile tiny.mp4\n' > "$M/evil.mp4"
+ck "concat demuxer refused"           "not on whitelist" "$(cd "$M" && ffmpeg -v error -format_whitelist "$WL" -i evil.mp4 -frames:v 1 -f null - 2>&1)"
+ck "a real file still opens under it" "ok" "$(ffmpeg -v error -format_whitelist "$WL" -i "$M/tiny.mp4" -frames:v 1 -f null - 2>/dev/null && echo ok)"
+
 rm -rf "$M"
 echo
 echo "================  $pass passed, $fail failed  ================"

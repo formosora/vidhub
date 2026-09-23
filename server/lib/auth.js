@@ -2,11 +2,22 @@
  * Auth: scrypt password hashing, DB-persisted sessions, API keys,
  * per-IP login rate limiting. Multi-user with admin / uploader roles.
  */
-import { scryptSync, timingSafeEqual, randomBytes } from 'node:crypto'
+import { scrypt, timingSafeEqual, randomBytes } from 'node:crypto'
+import { promisify } from 'node:util'
 import { q } from './db.js'
 import { conf, confNum } from './config.js'
 import { newToken, nowIso } from './util.js'
 import { AppError } from './i18n.js'
+
+/**
+ * scrypt is deliberately CPU-heavy (~tens of ms per hash). Run asynchronously on
+ * the libuv thread pool rather than the synchronous variant, which blocked the
+ * single event loop for the whole duration — a burst of logins would then stall
+ * every other request (health checks, in-flight streams) behind them. Defaults
+ * (N=16384, r=8, p=1) are unchanged, so hashes stored by the old sync path still
+ * verify.
+ */
+const scryptAsync = promisify(scrypt)
 
 /** Everything a session or key can authorise. A session always gets all of them. */
 export const SCOPES = ['read', 'upload', 'manage']
@@ -19,8 +30,9 @@ const hours = () => Math.max(1, confNum('session_hours')) * 3600_000
 
 // ---------- users ----------
 
-export function hashPassword(password, salt = randomBytes(16).toString('hex')) {
-  return { salt, hash: scryptSync(String(password), salt, 32).toString('hex') }
+export async function hashPassword(password, salt = randomBytes(16).toString('hex')) {
+  const hash = (await scryptAsync(String(password), salt, 32)).toString('hex')
+  return { salt, hash }
 }
 
 /** Single source of truth for password rules — throws a localisable AppError. */
@@ -31,12 +43,12 @@ export function assertPassword(password) {
   return p
 }
 
-export function createUser(username, password, role = 'uploader', dailyLimit = 0, visibility = 'public') {
+export async function createUser(username, password, role = 'uploader', dailyLimit = 0, visibility = 'public') {
   username = String(username || '').trim()
   if (!/^[a-zA-Z0-9_一-鿿-]{2,32}$/.test(username)) throw new AppError('auth.badUsername')
   assertPassword(password)
   if (q.get('SELECT id FROM users WHERE username = ?', username)) throw new AppError('auth.usernameTaken')
-  const { salt, hash } = hashPassword(password)
+  const { salt, hash } = await hashPassword(password)
   const r = q.run(
     `INSERT INTO users(username, pass_hash, salt, role, daily_limit, default_visibility, created)
      VALUES(?,?,?,?,?,?,?)`,
@@ -44,19 +56,19 @@ export function createUser(username, password, role = 'uploader', dailyLimit = 0
   return { id: Number(r.lastInsertRowid), username, role }
 }
 
-export function verifyUser(username, password) {
+export async function verifyUser(username, password) {
   const u = q.get('SELECT * FROM users WHERE username = ?', String(username || ''))
   if (!u || u.status !== 'active') return null
-  const { hash } = hashPassword(password, u.salt)
+  const { hash } = await hashPassword(password, u.salt)
   const a = Buffer.from(hash, 'hex'), b = Buffer.from(u.pass_hash, 'hex')
   return a.length === b.length && timingSafeEqual(a, b) ? u : null
 }
 
 /** First-run bootstrap: create the admin account from env (or a default). */
-export function ensureAdmin() {
+export async function ensureAdmin() {
   if (q.get('SELECT id FROM users LIMIT 1')) return
   const pwd = process.env.ADMIN_PASSWORD || 'change-me'
-  createUser('admin', pwd, 'admin')
+  await createUser('admin', pwd, 'admin')
   console.log(`[vidhub] admin account created (admin / ${pwd === 'change-me' ? 'change-me — PLEASE CHANGE' : 'from ADMIN_PASSWORD'})`)
 }
 

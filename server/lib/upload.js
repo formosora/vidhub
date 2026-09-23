@@ -281,10 +281,13 @@ export async function acceptUpload(req, { user, ip, region, orig, visibility }) 
     return { status: 400, error: ['up.badType'] }
   }
 
-  // uploader's own default unless the request asks for something specific
-  const vis = visibility === 'private' || visibility === 'public'
-    ? visibility
-    : (user?.default_visibility || conf('default_visibility') || 'public')
+  // `visibility` reaches here already validated by the caller — one of
+  // public | private | protected, or null when the request said nothing.
+  // Honour any explicit choice (protected included: the UI offers it and it is
+  // the only tier with real access control) and fall back to the uploader's
+  // default only when none was given. Passing protected through used to be
+  // dropped here, silently publishing a file the user asked to lock down.
+  const vis = visibility || user?.default_visibility || conf('default_visibility') || 'public'
 
   const tooLarge = ['up.tooLarge', confNum('max_size_mb')]
 

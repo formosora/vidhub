@@ -14,6 +14,21 @@ const FFMPEG = process.env.FFMPEG_PATH || 'ffmpeg'
 const FFPROBE = process.env.FFPROBE_PATH || 'ffprobe'
 const DATA_DIR = process.env.DATA_DIR || join(process.cwd(), 'data')
 
+/**
+ * The containers vidhub actually accepts, as ffmpeg demuxer names.
+ *
+ * A file's type is taken from its name, but ffmpeg detects the real container
+ * from the bytes. Without this, an upload named `x.mp4` whose contents are a
+ * concat/playlist script is opened by the `concat` demuxer, which can reference
+ * other files on disk and splice their frames into the attacker's own
+ * thumbnail/transcode. Passing this list as `-format_whitelist` before every
+ * `-i` confines the demuxer to formats we expect (verified: it opens every
+ * supported sample and refuses `concat`).
+ */
+const INPUT_FORMATS = 'mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi,mpegts,flv,asf,mpeg,mpegvideo,mpegps,rm,image2,image2pipe,png_pipe,mjpeg,jpeg_pipe,webp_pipe,webp,gif,bmp_pipe'
+/** `-i file`, guarded by the demuxer whitelist. Use for every user-supplied input. */
+const wlInput = file => ['-format_whitelist', INPUT_FORMATS, '-i', file]
+
 function bin(cmd, args, { timeout = 120_000, capture = false } = {}) {
   return new Promise((resolve, reject) => {
     const p = spawn(cmd, args, { stdio: ['ignore', capture ? 'pipe' : 'ignore', 'pipe'] })
@@ -87,7 +102,7 @@ export async function needsFaststart(file) {
  */
 export async function remuxFaststart(file) {
   const out = `${file}.fs${extname(file)}`
-  await bin(FFMPEG, ['-y', '-i', file, '-c', 'copy', '-map', '0',
+  await bin(FFMPEG, ['-y', ...wlInput(file), '-c', 'copy', '-map', '0',
     '-movflags', '+faststart', out], { timeout: 20 * 60_000 })
   return out
 }
@@ -96,7 +111,8 @@ export async function remuxFaststart(file) {
 
 export async function probe(file) {
   const { out } = await bin(FFPROBE, [
-    '-v', 'error', '-print_format', 'json', '-show_format', '-show_streams', file,
+    '-v', 'error', '-format_whitelist', INPUT_FORMATS,
+    '-print_format', 'json', '-show_format', '-show_streams', file,
   ], { capture: true, timeout: 30_000 })
   const j = JSON.parse(out.toString())
   const v = (j.streams || []).find(s => s.codec_type === 'video')
@@ -125,7 +141,13 @@ function watermarkFilters(pos) {
   if (mode === 1) {
     const size = Math.round((conf('water_size') || 24) * 1.6)
     const { x, y } = waterXY(pos, 'text_w', 'text_h')
-    return [`drawtext=text='${String(conf('water_text')).replace(/['\\:]/g, '')}':fontsize=${size}:fontcolor=${conf('water_color') || 'white@0.6'}:x=${x}:y=${y}:shadowcolor=black@0.4:shadowx=1:shadowy=1`]
+    const text = String(conf('water_text')).replace(/['\\:]/g, '')
+    // water_color lands unquoted in the filtergraph, so restrict it to the
+    // characters an ffmpeg colour can legitimately use (name, #rrggbb, 0xRRGGBBAA,
+    // @alpha). Without this a value like `white,metadata=...:file=...` would splice
+    // in extra filters that read or write files as the media worker.
+    const color = (String(conf('water_color') || '').replace(/[^\w@#.]/g, '')) || 'white@0.6'
+    return [`drawtext=text='${text}':fontsize=${size}:fontcolor=${color}:x=${x}:y=${y}:shadowcolor=black@0.4:shadowx=1:shadowy=1`]
   }
   // basename-only: the path comes from admin settings, keep it inside DATA_DIR
   const img = join(DATA_DIR, basename(conf('water_img') || 'watermark.png'))
@@ -147,7 +169,7 @@ export async function makeThumb(file, out, w = 320, duration = 0) {
   const scale = `scale='min(${w},iw)':-2`
   const seek = duration > 0 && duration < 2 ? Math.max(0, duration / 2) : 1
   const shoot = at => bin(FFMPEG,
-    ['-y', ...(at > 0 ? ['-ss', String(at)] : []), '-i', file, '-frames:v', '1',
+    ['-y', ...(at > 0 ? ['-ss', String(at)] : []), ...wlInput(file), '-frames:v', '1',
       '-vf', scale, '-q:v', '4', out],
     { timeout: 60_000 })
 
@@ -156,7 +178,7 @@ export async function makeThumb(file, out, w = 320, duration = 0) {
 }
 
 export async function makeImageThumb(file, out, w = 320) {
-  await bin(FFMPEG, ['-y', '-i', file, '-frames:v', '1',
+  await bin(FFMPEG, ['-y', ...wlInput(file), '-frames:v', '1',
     '-vf', `scale='min(${w},iw)':-2`, '-q:v', '4', out], { timeout: 60_000 })
 }
 
@@ -210,8 +232,8 @@ export async function processVideo(file, ext, meta) {
 
   const targetExt = convertTo || ext
   const out = file + '.transcoding.' + targetExt
-  const args = ['-y', '-i', file]
-  if (wmImage) args.push('-i', wmImage.image)
+  const args = ['-y', ...wlInput(file)]
+  if (wmImage) args.push(...wlInput(wmImage.image))
 
   const vParts = [...filters, ...wmText]
   if (wmImage) {
@@ -248,8 +270,8 @@ export async function processImage(file, ext) {
   const wmText = wm.filter(f => typeof f === 'string')
   const out = file + '.proc.jpg'
 
-  const args = ['-y', '-i', file]
-  if (wmImage) args.push('-i', wmImage.image)
+  const args = ['-y', ...wlInput(file)]
+  if (wmImage) args.push(...wlInput(wmImage.image))
   const vParts = [...filters, ...wmText]
   if (wmImage) {
     const xy = waterXY(conf('water_position'), 'overlay_w', 'overlay_h')
@@ -271,7 +293,7 @@ export async function extractFrames(file, n = 4, size = 96) {
     const at = dur > 2 ? (dur * i) / (n + 1) : i - 1
     try {
       const { out } = await bin(FFMPEG, [
-        '-ss', at.toFixed(1), '-i', file, '-frames:v', '1',
+        '-ss', at.toFixed(1), ...wlInput(file), '-frames:v', '1',
         '-vf', `scale=${size}:${size}:force_original_aspect_ratio=decrease,pad=${size}:${size}:(ow-iw)/2:(oh-ih)/2`,
         '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-',
       ], { capture: true, timeout: 30_000 })
@@ -284,7 +306,7 @@ export async function extractFrames(file, n = 4, size = 96) {
 /** Same for a still image. */
 export async function imageToPixels(file, size = 128) {
   const { out } = await bin(FFMPEG, [
-    '-i', file, '-frames:v', '1',
+    ...wlInput(file), '-frames:v', '1',
     '-vf', `scale=${size}:${size}:force_original_aspect_ratio=decrease,pad=${size}:${size}:(ow-iw)/2:(oh-ih)/2`,
     '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-',
   ], { capture: true, timeout: 30_000 })
